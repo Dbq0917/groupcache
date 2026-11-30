@@ -250,6 +250,309 @@ func (p fakePeers) PickPeer(key string) (peer ProtoGetter, ok bool) {
 	return p[n], p[n] != nil
 }
 
+// swappablePeers is a PeerPicker whose ring can be replaced under a
+// lock, mirroring how HTTPPool.Set swaps the ring in production.
+type swappablePeers struct {
+	mu sync.RWMutex
+	p  fakePeers
+}
+
+func (s *swappablePeers) PickPeer(key string) (ProtoGetter, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.p.PickPeer(key)
+}
+
+func (s *swappablePeers) Set(p fakePeers) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.p = p
+}
+
+// TestOwnershipFlip grows the cluster from 5 nodes to 6 and verifies
+// that cached entries are re-validated against the new ring: keys that
+// moved away are purged from mainCache and re-fetched from their new
+// owner, keys that became ours are purged from hotCache and loaded
+// locally, keys that stayed ours are kept, and the two caches never
+// exceed cacheBytes.
+func TestOwnershipFlip(t *testing.T) {
+	peer0 := &fakePeer{}
+	peer1 := &fakePeer{}
+	peer2 := &fakePeer{}
+	peer3 := &fakePeer{}
+	oldRing := fakePeers([]ProtoGetter{peer0, peer1, peer2, peer3, nil})
+	picker := &swappablePeers{p: oldRing}
+
+	localHits := 0
+	getter := func(_ context.Context, key string, dest Sink) error {
+		localHits++
+		return dest.SetString("got:" + key)
+	}
+	const testCacheSize = 1 << 20
+	g := newGroup("TestOwnershipFlip-group", testCacheSize, GetterFunc(getter), picker)
+	g.rand = rand.New(rand.NewSource(789))
+
+	const n = 300
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("key-%d", i)
+	}
+	getAll := func() {
+		t.Helper()
+		for _, key := range keys {
+			var s string
+			if err := g.Get(dummyCtx, key, StringSink(&s)); err != nil {
+				t.Fatalf("Get(%q): %v", key, err)
+			}
+			if want := "got:" + key; s != want {
+				t.Fatalf("Get(%q) = %q; want %q", key, s, want)
+			}
+		}
+	}
+	owns := func(p PeerPicker, key string) bool {
+		_, remote := p.PickPeer(key)
+		return !remote
+	}
+	checkQuota := func() {
+		t.Helper()
+		mainBytes := g.CacheStats(MainCache).Bytes
+		hotBytes := g.CacheStats(HotCache).Bytes
+		if mainBytes+hotBytes > testCacheSize {
+			t.Errorf("mainCache+hotCache = %d+%d bytes; exceeds cacheBytes %d", mainBytes, hotBytes, testCacheSize)
+		}
+	}
+
+	getAll()
+	checkQuota()
+
+	// Record where each key lives under the 5-node ring.
+	wasHot := make(map[string]bool)
+	for _, key := range keys {
+		_, inMain := g.mainCache.get(key)
+		_, wasHot[key] = g.hotCache.get(key)
+		if owns(oldRing, key) != inMain {
+			t.Fatalf("key %q: owned=%v but inMain=%v before flip", key, owns(oldRing, key), inMain)
+		}
+	}
+
+	// Grow the cluster from 5 nodes to 6 and re-validate the caches
+	// against the new ring.
+	peer4 := &fakePeer{}
+	newRing := fakePeers([]ProtoGetter{peer0, peer1, peer2, peer3, peer4, nil})
+	picker.Set(newRing)
+	g.revalidateOwnership()
+	checkQuota()
+
+	flipped := 0
+	for _, key := range keys {
+		if owns(oldRing, key) != owns(newRing, key) {
+			flipped++
+		}
+	}
+	if flipped == 0 {
+		t.Fatal("ring change did not flip ownership of any key")
+	}
+
+	// Every surviving entry must sit on the side matching the new ring.
+	var wantMainItems, wantHotItems int64
+	for _, key := range keys {
+		_, inMain := g.mainCache.get(key)
+		_, inHot := g.hotCache.get(key)
+		if owns(newRing, key) {
+			if inHot {
+				t.Errorf("owned key %q left in hotCache after purge", key)
+			}
+			if owns(oldRing, key) {
+				if !inMain {
+					t.Errorf("still-owned key %q purged from mainCache", key)
+				}
+				wantMainItems++
+			}
+		} else {
+			if inMain {
+				t.Errorf("key %q owned by a peer left in mainCache after purge", key)
+			}
+			if wasHot[key] {
+				if !inHot {
+					t.Errorf("still-foreign key %q purged from hotCache", key)
+				}
+				wantHotItems++
+			}
+		}
+	}
+	if got := g.mainCache.items(); got != wantMainItems {
+		t.Errorf("mainCache has %d items; want %d", got, wantMainItems)
+	}
+	if got := g.hotCache.items(); got != wantHotItems {
+		t.Errorf("hotCache has %d items; want %d", got, wantHotItems)
+	}
+
+	// Re-fetch everything: keys that moved away must go back over the
+	// network to their new owner, keys that became ours must be loaded
+	// locally exactly once, and keys that stayed put must be cache hits.
+	localHits = 0
+	allPeers := []*fakePeer{peer0, peer1, peer2, peer3, peer4}
+	for _, p := range allPeers {
+		p.hits = 0
+	}
+	getAll()
+	checkQuota()
+
+	wantPeerHits := make(map[*fakePeer]int)
+	wantLocal := 0
+	for _, key := range keys {
+		old, now := owns(oldRing, key), owns(newRing, key)
+		switch {
+		case !old && now:
+			wantLocal++ // newly owned: purged from hotCache, loaded locally
+		case old && !now, !old && !now && !wasHot[key]:
+			// Moved away, or still foreign and not replicated:
+			// fetched from the (new) owner.
+			pg, _ := newRing.PickPeer(key)
+			wantPeerHits[pg.(*fakePeer)]++
+		}
+	}
+	if localHits != wantLocal {
+		t.Errorf("localHits = %d; want %d (newly owned keys)", localHits, wantLocal)
+	}
+	for _, p := range allPeers {
+		if p.hits != wantPeerHits[p] {
+			t.Errorf("peer hits = %d; want %d", p.hits, wantPeerHits[p])
+		}
+	}
+
+	// After the reload, every key we own must be in mainCache.
+	var wantMain int64
+	for _, key := range keys {
+		if !owns(newRing, key) {
+			continue
+		}
+		wantMain++
+		if _, inMain := g.mainCache.get(key); !inMain {
+			t.Errorf("owned key %q not in mainCache after reload", key)
+		}
+	}
+	if got := g.mainCache.items(); got != wantMain {
+		t.Errorf("mainCache has %d items; want %d (all owned keys)", got, wantMain)
+	}
+}
+
+// blockingPeer blocks in Get until released, to hold a peer load
+// in flight while the ring changes.
+type blockingPeer struct {
+	fakePeer
+	started chan struct{}
+	release chan struct{}
+}
+
+func (p *blockingPeer) Get(ctx context.Context, in *pb.GetRequest, out *pb.GetResponse) error {
+	close(p.started)
+	<-p.release
+	return p.fakePeer.Get(ctx, in, out)
+}
+
+// TestOwnershipFlipDuringLoad verifies that a load started before a
+// ring change cannot write its result into the wrong cache when it
+// completes after the change.
+func TestOwnershipFlipDuringLoad(t *testing.T) {
+	oldRing := fakePeers([]ProtoGetter{&fakePeer{}, &fakePeer{}, &fakePeer{}, &fakePeer{}, nil})
+	newRing := fakePeers([]ProtoGetter{&fakePeer{}, &fakePeer{}, &fakePeer{}, &fakePeer{}, &fakePeer{}, nil})
+	owns := func(p PeerPicker, key string) bool {
+		_, remote := p.PickPeer(key)
+		return !remote
+	}
+
+	// keyA is ours under the old ring and a peer's under the new one;
+	// keyB is the reverse.
+	var keyA, keyB string
+	for i := 0; keyA == "" || keyB == ""; i++ {
+		k := fmt.Sprintf("flip-key-%d", i)
+		switch old, now := owns(oldRing, k), owns(newRing, k); {
+		case old && !now && keyA == "":
+			keyA = k
+		case !old && now && keyB == "":
+			keyB = k
+		}
+	}
+
+	t.Run("local_load_loses_ownership", func(t *testing.T) {
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		getter := func(_ context.Context, key string, dest Sink) error {
+			close(entered)
+			<-release
+			return dest.SetString("got:" + key)
+		}
+		picker := &swappablePeers{p: oldRing}
+		g := newGroup("TestOwnershipFlipDuringLoad-local", 1<<20, GetterFunc(getter), picker)
+
+		resc := make(chan error, 1)
+		go func() {
+			var s string
+			resc <- g.Get(dummyCtx, keyA, StringSink(&s))
+		}()
+		<-entered // the local load is in flight
+
+		// The ring flips underneath the in-flight load.
+		picker.Set(newRing)
+		g.revalidateOwnership()
+		close(release)
+		if err := <-resc; err != nil {
+			t.Fatal(err)
+		}
+
+		// The late-arriving load must not land in mainCache: keyA is
+		// no longer ours.
+		if _, ok := g.mainCache.get(keyA); ok {
+			t.Errorf("late load of %q landed in mainCache after ownership moved away", keyA)
+		}
+		if _, ok := g.hotCache.get(keyA); !ok {
+			t.Errorf("late load of %q not in hotCache, the side matching the new ring", keyA)
+		}
+	})
+
+	t.Run("peer_load_gains_ownership", func(t *testing.T) {
+		bp := &blockingPeer{started: make(chan struct{}), release: make(chan struct{})}
+		// Same ring shape as oldRing, but every remote slot blocks.
+		blockingRing := fakePeers([]ProtoGetter{bp, bp, bp, bp, nil})
+		picker := &swappablePeers{p: blockingRing}
+		getter := func(_ context.Context, key string, dest Sink) error {
+			return dest.SetString("got:" + key)
+		}
+		g := newGroup("TestOwnershipFlipDuringLoad-peer", 1<<20, GetterFunc(getter), picker)
+		// Force the hotCache populate branch in getFromPeer.
+		seed := int64(0)
+		for rand.New(rand.NewSource(seed)).Intn(10) != 0 {
+			seed++
+		}
+		g.rand = rand.New(rand.NewSource(seed))
+
+		resc := make(chan error, 1)
+		go func() {
+			var s string
+			resc <- g.Get(dummyCtx, keyB, StringSink(&s))
+		}()
+		<-bp.started // the peer load is in flight
+
+		// The ring flips underneath the in-flight load; keyB is ours now.
+		picker.Set(newRing)
+		g.revalidateOwnership()
+		close(bp.release)
+		if err := <-resc; err != nil {
+			t.Fatal(err)
+		}
+
+		// The late-arriving load must not land in hotCache: keyB is
+		// ours now and belongs in mainCache.
+		if _, ok := g.hotCache.get(keyB); ok {
+			t.Errorf("late load of %q landed in hotCache after ownership moved here", keyB)
+		}
+		if _, ok := g.mainCache.get(keyB); !ok {
+			t.Errorf("late load of %q not in mainCache, the side matching the new ring", keyB)
+		}
+	})
+}
+
 // TestPeers tests that peers (virtual, in-process) are hit, and how much.
 func TestPeers(t *testing.T) {
 	once.Do(testSetup)

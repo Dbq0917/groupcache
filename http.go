@@ -118,13 +118,16 @@ func NewHTTPPoolOpts(self string, o *HTTPPoolOptions) *HTTPPool {
 // for example "http://example.net:8000".
 func (p *HTTPPool) Set(peers ...string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.peers = consistenthash.New(p.opts.Replicas, p.opts.HashFn)
 	p.peers.Add(peers...)
 	p.httpGetters = make(map[string]*httpGetter, len(peers))
 	for _, peer := range peers {
 		p.httpGetters[peer] = &httpGetter{transport: p.Transport, baseURL: peer + p.opts.BasePath}
 	}
+	p.mu.Unlock()
+	// The ring changed: drop cached entries whose ownership moved so
+	// stale copies don't keep occupying cacheBytes on the wrong side.
+	revalidateGroups()
 }
 
 func (p *HTTPPool) PickPeer(key string) (ProtoGetter, bool) {

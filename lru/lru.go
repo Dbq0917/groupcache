@@ -103,6 +103,19 @@ func (c *Cache) RemoveOldest() {
 	}
 }
 
+// RemoveMatching removes all entries whose key satisfies pred,
+// invoking OnEvicted for each removed entry.
+func (c *Cache) RemoveMatching(pred func(Key) bool) {
+	if c.cache == nil {
+		return
+	}
+	for k := range c.cache {
+		if pred(k) {
+			c.Remove(k)
+		}
+	}
+}
+
 func (c *Cache) removeElement(e *list.Element) {
 	c.ll.Remove(e)
 	kv := e.Value.(*entry)

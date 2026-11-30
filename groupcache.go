@@ -162,6 +162,12 @@ type Group struct {
 	// of key/value pairs that can be stored globally.
 	hotCache cache
 
+	// cacheMu serializes cache population against ownership
+	// revalidation (revalidateOwnership). A load that started before
+	// the peer ring changed must not be able to write its result
+	// into the wrong cache after the change.
+	cacheMu sync.Mutex
+
 	// loadGroup ensures that each key is only fetched once
 	// (either locally or remotely), regardless of the number of
 	// concurrent callers.
@@ -288,7 +294,7 @@ func (g *Group) load(ctx context.Context, key string, dest Sink) (value ByteView
 		}
 		g.Stats.LocalLoads.Add(1)
 		destPopulated = true // only one caller of load gets this return value
-		g.populateCache(key, value, &g.mainCache)
+		g.populateCache(key, value)
 		return value, nil
 	})
 	if err == nil {
@@ -326,26 +332,46 @@ func (g *Group) getFromPeer(ctx context.Context, peer ProtoGetter, key string) (
 		pop = rand.Intn(10) == 0
 	}
 	if pop {
-		g.populateCache(key, value, &g.hotCache)
+		g.populateCache(key, value)
 	}
 	return value, nil
+}
+
+// ownsKey reports whether this peer is the authoritative owner of key
+// according to the current peer ring. It only consults the local
+// PeerPicker and never performs any network I/O.
+func (g *Group) ownsKey(key string) bool {
+	_, isRemote := g.peers.PickPeer(key)
+	return !isRemote
 }
 
 func (g *Group) lookupCache(key string) (value ByteView, ok bool) {
 	if g.cacheBytes <= 0 {
 		return
 	}
-	value, ok = g.mainCache.get(key)
-	if ok {
-		return
+	// A key is only ever served from the cache matching its current
+	// owner: mainCache for keys this peer owns, hotCache for keys a
+	// remote peer owns. Entries left on the wrong side by a ring
+	// change are never read and are dropped by revalidateOwnership.
+	if g.ownsKey(key) {
+		return g.mainCache.get(key)
 	}
-	value, ok = g.hotCache.get(key)
-	return
+	return g.hotCache.get(key)
 }
 
-func (g *Group) populateCache(key string, value ByteView, cache *cache) {
+// populateCache adds key to whichever cache matches the key's current
+// owner. The ownership check and the insertion are serialized with
+// revalidateOwnership via g.cacheMu, so a load started before a ring
+// change cannot land on the wrong side of the new ring.
+func (g *Group) populateCache(key string, value ByteView) {
 	if g.cacheBytes <= 0 {
 		return
+	}
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	cache := &g.hotCache
+	if g.ownsKey(key) {
+		cache = &g.mainCache
 	}
 	cache.add(key, value)
 
@@ -365,6 +391,32 @@ func (g *Group) populateCache(key string, value ByteView, cache *cache) {
 			victim = &g.hotCache
 		}
 		victim.removeOldest()
+	}
+}
+
+// revalidateOwnership drops cached entries that no longer belong on
+// their side of the cache after a peer ring change: mainCache entries
+// this peer no longer owns and hotCache entries this peer now owns.
+// Entries whose ownership is unchanged are left alone.
+func (g *Group) revalidateOwnership() {
+	if g.cacheBytes <= 0 {
+		return
+	}
+	g.peersOnce.Do(g.initPeers)
+	g.cacheMu.Lock()
+	defer g.cacheMu.Unlock()
+	g.mainCache.removeMatching(func(key string) bool { return !g.ownsKey(key) })
+	g.hotCache.removeMatching(func(key string) bool { return g.ownsKey(key) })
+}
+
+// revalidateGroups is called when the peer ring may have changed
+// (e.g. by HTTPPool.Set) so that every group can drop cache entries
+// whose ownership moved to a different peer.
+func revalidateGroups() {
+	mu.RLock()
+	defer mu.RUnlock()
+	for _, g := range groups {
+		g.revalidateOwnership()
 	}
 }
 
@@ -453,6 +505,14 @@ func (c *cache) removeOldest() {
 	defer c.mu.Unlock()
 	if c.lru != nil {
 		c.lru.RemoveOldest()
+	}
+}
+
+func (c *cache) removeMatching(pred func(key string) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.lru != nil {
+		c.lru.RemoveMatching(func(k lru.Key) bool { return pred(k.(string)) })
 	}
 }
 
