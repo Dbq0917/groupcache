@@ -17,7 +17,10 @@ limitations under the License.
 // Package lru implements an LRU cache.
 package lru
 
-import "container/list"
+import (
+	"container/list"
+	"time"
+)
 
 // Cache is an LRU cache. It is not safe for concurrent access.
 type Cache struct {
@@ -37,8 +40,9 @@ type Cache struct {
 type Key interface{}
 
 type entry struct {
-	key   Key
-	value interface{}
+	key      Key
+	value    interface{}
+	expireAt time.Time
 }
 
 // New creates a new Cache.
@@ -54,6 +58,20 @@ func New(maxEntries int) *Cache {
 
 // Add adds a value to the cache.
 func (c *Cache) Add(key Key, value interface{}) {
+	c.add(key, value, time.Time{})
+}
+
+// AddWithTTL adds a value to the cache that expires after ttl.
+// A non-positive ttl means the value never expires, matching Add.
+func (c *Cache) AddWithTTL(key Key, value interface{}, ttl time.Duration) {
+	var expireAt time.Time
+	if ttl > 0 {
+		expireAt = time.Now().Add(ttl)
+	}
+	c.add(key, value, expireAt)
+}
+
+func (c *Cache) add(key Key, value interface{}, expireAt time.Time) {
 	if c.cache == nil {
 		c.cache = make(map[interface{}]*list.Element)
 		c.ll = list.New()
@@ -61,9 +79,10 @@ func (c *Cache) Add(key Key, value interface{}) {
 	if ee, ok := c.cache[key]; ok {
 		c.ll.MoveToFront(ee)
 		ee.Value.(*entry).value = value
+		ee.Value.(*entry).expireAt = expireAt
 		return
 	}
-	ele := c.ll.PushFront(&entry{key, value})
+	ele := c.ll.PushFront(&entry{key: key, value: value, expireAt: expireAt})
 	c.cache[key] = ele
 	if c.MaxEntries != 0 && c.ll.Len() > c.MaxEntries {
 		c.RemoveOldest()
@@ -76,8 +95,13 @@ func (c *Cache) Get(key Key) (value interface{}, ok bool) {
 		return
 	}
 	if ele, hit := c.cache[key]; hit {
+		en := ele.Value.(*entry)
+		if !en.expireAt.IsZero() && time.Now().After(en.expireAt) {
+			c.removeElement(ele)
+			return nil, false
+		}
 		c.ll.MoveToFront(ele)
-		return ele.Value.(*entry).value, true
+		return en.value, true
 	}
 	return
 }

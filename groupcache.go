@@ -31,6 +31,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	pb "github.com/golang/groupcache/groupcachepb"
 	"github.com/golang/groupcache/lru"
@@ -83,6 +84,17 @@ func GetGroup(name string) *Group {
 // The group name must be unique for each getter.
 func NewGroup(name string, cacheBytes int64, getter Getter) *Group {
 	return newGroup(name, cacheBytes, getter, nil)
+}
+
+// NewGroupWithTTL is like NewGroup, but every cached entry expires after
+// ttl. A non-positive ttl disables expiration and behaves exactly like
+// NewGroup: entries then only leave the cache through capacity eviction.
+func NewGroupWithTTL(name string, cacheBytes int64, ttl time.Duration, getter Getter) *Group {
+	g := newGroup(name, cacheBytes, getter, nil)
+	g.ttl = ttl
+	g.mainCache.ttl = ttl
+	g.hotCache.ttl = ttl
+	return g
 }
 
 // If peers is nil, the peerPicker is called via a sync.Once to initialize it.
@@ -145,6 +157,10 @@ type Group struct {
 	peersOnce  sync.Once
 	peers      PeerPicker
 	cacheBytes int64 // limit for sum of mainCache and hotCache size
+
+	// ttl is the time-to-live applied to entries written to either
+	// cache. A non-positive value means entries never expire.
+	ttl time.Duration
 
 	// mainCache is a cache of the keys for which this process
 	// (amongst its peers) is authoritative. That is, this cache
@@ -401,6 +417,7 @@ type cache struct {
 	mu         sync.RWMutex
 	nbytes     int64 // of all keys and values
 	lru        *lru.Cache
+	ttl        time.Duration // time-to-live of newly added entries; <= 0 means never expire
 	nhit, nget int64
 	nevict     int64 // number of evictions
 }
@@ -429,7 +446,11 @@ func (c *cache) add(key string, value ByteView) {
 			},
 		}
 	}
-	c.lru.Add(key, value)
+	if c.ttl > 0 {
+		c.lru.AddWithTTL(key, value, c.ttl)
+	} else {
+		c.lru.Add(key, value)
+	}
 	c.nbytes += int64(len(key)) + int64(value.Len())
 }
 
@@ -440,6 +461,8 @@ func (c *cache) get(key string) (value ByteView, ok bool) {
 	if c.lru == nil {
 		return
 	}
+	// lru.Get drops and reports a miss for entries whose ttl has
+	// elapsed, so stale data is neither returned nor left behind.
 	vi, ok := c.lru.Get(key)
 	if !ok {
 		return

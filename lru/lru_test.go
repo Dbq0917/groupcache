@@ -19,6 +19,7 @@ package lru
 import (
 	"fmt"
 	"testing"
+	"time"
 )
 
 type simpleStruct struct {
@@ -70,6 +71,58 @@ func TestRemove(t *testing.T) {
 	lru.Remove("myKey")
 	if _, ok := lru.Get("myKey"); ok {
 		t.Fatal("TestRemove returned a removed entry")
+	}
+}
+
+func TestExpiration(t *testing.T) {
+	// Entries added with a ttl expire lazily on Get.
+	lru := New(0)
+	lru.AddWithTTL("ttlKey", 1234, 50*time.Millisecond)
+	if _, ok := lru.Get("ttlKey"); !ok {
+		t.Fatal("entry not found before its ttl elapsed")
+	}
+	time.Sleep(80 * time.Millisecond)
+	if _, ok := lru.Get("ttlKey"); ok {
+		t.Fatal("expired entry was still returned")
+	}
+	// The stale entry is removed rather than left behind.
+	if lru.Len() != 0 {
+		t.Fatalf("expected expired entry to be removed; len = %d", lru.Len())
+	}
+
+	// Entries added via Add never expire, even after waiting.
+	lru.Add("foreverKey", 5678)
+	time.Sleep(80 * time.Millisecond)
+	if val, ok := lru.Get("foreverKey"); !ok || val != 5678 {
+		t.Fatalf("non-ttl entry changed unexpectedly; val = %v, ok = %v", val, ok)
+	}
+
+	// A non-positive ttl is treated as no expiration.
+	lru.AddWithTTL("zeroTTLKey", 9012, 0)
+	time.Sleep(20 * time.Millisecond)
+	if _, ok := lru.Get("zeroTTLKey"); !ok {
+		t.Fatal("entry with zero ttl should not expire")
+	}
+}
+
+func TestEvictionCallbackOnExpiry(t *testing.T) {
+	evicted := make(chan Key, 1)
+	lru := New(0)
+	lru.OnEvicted = func(key Key, value interface{}) {
+		evicted <- key
+	}
+	lru.AddWithTTL("ttlKey", 1234, 30*time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
+	if _, ok := lru.Get("ttlKey"); ok {
+		t.Fatal("expired entry was still returned")
+	}
+	select {
+	case key := <-evicted:
+		if key != "ttlKey" {
+			t.Fatalf("evicted key = %v; want ttlKey", key)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OnEvicted was not called for the expired entry")
 	}
 }
 

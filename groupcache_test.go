@@ -186,6 +186,99 @@ func TestCaching(t *testing.T) {
 	}
 }
 
+// TestCachingWithTTL verifies that entries carry a time-to-live: a Get
+// after the ttl elapses must treat the cached value as stale, drop it,
+// and fall back to the getter again. It also checks that concurrent
+// Gets on an expired key collapse into a single fill via singleflight,
+// and that groups without a ttl keep caching forever as before.
+func TestCachingWithTTL(t *testing.T) {
+	ttlGroupName := fmt.Sprintf("ttl-group-%d", time.Now().UnixNano())
+	ttlGroup := NewGroupWithTTL(ttlGroupName, cacheSize, 100*time.Millisecond, GetterFunc(func(_ context.Context, key string, dest Sink) error {
+		cacheFills.Add(1)
+		return dest.SetString("ECHO:" + key)
+	}))
+
+	const ttlKey = "TestCachingWithTTL-key"
+	get := func() {
+		var s string
+		if err := ttlGroup.Get(dummyCtx, ttlKey, StringSink(&s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// First Get fills the cache; repeated Gets within the ttl hit it.
+	if fills := countFills(func() {
+		for i := 0; i < 5; i++ {
+			get()
+		}
+	}); fills != 1 {
+		t.Fatalf("expected 1 cache fill before expiry; got %d", fills)
+	}
+
+	if got := ttlGroup.mainCache.items(); got != 1 {
+		t.Fatalf("mainCache has %d items; want 1", got)
+	}
+
+	// Once the ttl elapses, the stale entry is dropped and the getter
+	// runs a second time.
+	time.Sleep(200 * time.Millisecond)
+	if fills := countFills(get); fills != 1 {
+		t.Fatalf("expected 1 cache fill after ttl expiry; got %d", fills)
+	}
+
+	// The expired entry must have been replaced, not duplicated.
+	if got := ttlGroup.mainCache.items(); got != 1 {
+		t.Errorf("mainCache has %d items after refill; want 1", got)
+	}
+
+	// Concurrent Gets racing the expiry must be deduplicated by
+	// singleflight, so the getter is invoked only once.
+	time.Sleep(200 * time.Millisecond)
+	const nConcurrent = 16
+	start := make(chan struct{})
+	done := make(chan struct{}, nConcurrent)
+	for i := 0; i < nConcurrent; i++ {
+		go func() {
+			<-start
+			get()
+			done <- struct{}{}
+		}()
+	}
+	fillsBefore := cacheFills.Get()
+	close(start)
+	for i := 0; i < nConcurrent; i++ {
+		<-done
+	}
+	if fills := cacheFills.Get() - fillsBefore; fills != 1 {
+		t.Errorf("expected 1 fill for %d concurrent Gets after expiry; got %d", nConcurrent, fills)
+	}
+	if got := ttlGroup.mainCache.items(); got != 1 {
+		t.Errorf("mainCache has %d items after concurrent refill; want 1", got)
+	}
+}
+
+// TestCachingWithoutTTL verifies that a group created without a ttl
+// never expires its entries, regardless of elapsed time.
+func TestCachingWithoutTTL(t *testing.T) {
+	noTTLGroupName := fmt.Sprintf("no-ttl-group-%d", time.Now().UnixNano())
+	noTTLGroup := NewGroup(noTTLGroupName, cacheSize, GetterFunc(func(_ context.Context, key string, dest Sink) error {
+		cacheFills.Add(1)
+		return dest.SetString("ECHO:" + key)
+	}))
+	const noTTLKey = "TestCachingWithoutTTL-key"
+	get := func() {
+		var s string
+		if err := noTTLGroup.Get(dummyCtx, noTTLKey, StringSink(&s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get()
+	time.Sleep(150 * time.Millisecond)
+	if fills := countFills(get); fills != 0 {
+		t.Errorf("expected 0 cache fills without ttl after waiting; got %d", fills)
+	}
+}
+
 func TestCacheEviction(t *testing.T) {
 	once.Do(testSetup)
 	testKey := "TestCacheEviction-key"
