@@ -181,8 +181,9 @@ type Group struct {
 // satisfies.  We define this so that we may test with an alternate
 // implementation.
 type flightGroup interface {
-	// Done is called when Do is done.
-	Do(key string, fn func() (interface{}, error)) (interface{}, error)
+	// DoChan starts the given function once for key and returns a
+	// channel that yields the shared result when it completes.
+	DoChan(key string, fn func() (interface{}, error)) <-chan singleflight.Result
 }
 
 // Stats are per-group statistics.
@@ -240,7 +241,15 @@ func (g *Group) Get(ctx context.Context, key string, dest Sink) error {
 // load loads key either by invoking the getter locally or by sending it to another machine.
 func (g *Group) load(ctx context.Context, key string, dest Sink) (value ByteView, destPopulated bool, err error) {
 	g.Stats.Loads.Add(1)
-	viewi, err := g.loadGroup.Do(key, func() (interface{}, error) {
+	// Decouple the shared, de-duplicated load from the caller's
+	// context. The fetch must survive any individual caller giving up
+	// (for example, its request timing out): otherwise cancelling the
+	// single leader would cancel the single in-flight load and every
+	// other waiter would receive "context canceled" with nothing
+	// written to the cache. Each caller still gets to abandon its own
+	// wait via the select below.
+	resCh := g.loadGroup.DoChan(key, func() (interface{}, error) {
+		loadCtx := context.Background()
 		// Check the cache again because singleflight can only dedup calls
 		// that overlap concurrently.  It's possible for 2 concurrent
 		// requests to miss the cache, resulting in 2 load() calls.  An
@@ -258,9 +267,9 @@ func (g *Group) load(ctx context.Context, key string, dest Sink) (value ByteView
 		// 2: lookupCache("key")
 		// 1: load("key")
 		// 2: load("key")
-		// 1: loadGroup.Do("key", fn)
+		// 1: loadGroup.DoChan("key", fn)
 		// 1: fn()
-		// 2: loadGroup.Do("key", fn)
+		// 2: loadGroup.DoChan("key", fn)
 		// 2: fn()
 		if value, cacheHit := g.lookupCache(key); cacheHit {
 			g.Stats.CacheHits.Add(1)
@@ -270,7 +279,7 @@ func (g *Group) load(ctx context.Context, key string, dest Sink) (value ByteView
 		var value ByteView
 		var err error
 		if peer, ok := g.peers.PickPeer(key); ok {
-			value, err = g.getFromPeer(ctx, peer, key)
+			value, err = g.getFromPeer(loadCtx, peer, key)
 			if err == nil {
 				g.Stats.PeerLoads.Add(1)
 				return value, nil
@@ -281,7 +290,7 @@ func (g *Group) load(ctx context.Context, key string, dest Sink) (value ByteView
 			// probably boring (normal task movement), so not
 			// worth logging I imagine.
 		}
-		value, err = g.getLocally(ctx, key, dest)
+		value, err = g.getLocally(loadCtx, key, dest)
 		if err != nil {
 			g.Stats.LocalLoadErrs.Add(1)
 			return nil, err
@@ -291,10 +300,18 @@ func (g *Group) load(ctx context.Context, key string, dest Sink) (value ByteView
 		g.populateCache(key, value, &g.mainCache)
 		return value, nil
 	})
-	if err == nil {
-		value = viewi.(ByteView)
+
+	select {
+	case <-ctx.Done():
+		// This caller abandoned the shared load, but the load itself
+		// keeps running and will still populate the cache on success.
+		return ByteView{}, false, ctx.Err()
+	case res := <-resCh:
+		if res.Err != nil {
+			return ByteView{}, false, res.Err
+		}
+		return res.Val.(ByteView), destPopulated, nil
 	}
-	return
 }
 
 func (g *Group) getLocally(ctx context.Context, key string, dest Sink) (ByteView, error) {

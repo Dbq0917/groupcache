@@ -33,6 +33,7 @@ import (
 	"github.com/golang/protobuf/proto"
 
 	pb "github.com/golang/groupcache/groupcachepb"
+	"github.com/golang/groupcache/singleflight"
 	testpb "github.com/golang/groupcache/testpb"
 )
 
@@ -48,6 +49,10 @@ var (
 	// protoGroup's Getter have been called. Read using the
 	// cacheFills function.
 	cacheFills AtomicInt
+
+	// dupSuppressSeq makes per-test group names unique so
+	// TestGetDupSuppressString can run repeatedly in one process.
+	dupSuppressSeq AtomicInt
 )
 
 const (
@@ -79,45 +84,91 @@ func testSetup() {
 	}))
 }
 
-// TestGetDupSuppressString tests that a Getter's Get method is only called once with two
-// outstanding callers.  This is the string variant.
+// TestGetDupSuppressString tests that a Getter's Get method is only called
+// once with two outstanding callers, and that the shared load is decoupled
+// from the callers' contexts: the first caller cancelling its own request
+// must not abort the in-flight load or take down the waiting caller.  This
+// is the string variant.
 func TestGetDupSuppressString(t *testing.T) {
 	once.Do(testSetup)
-	// Start two getters. The first should block (waiting reading
-	// from stringc) and the second should latch on to the first
-	// one.
-	resc := make(chan string, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			var s string
-			if err := stringGroup.Get(dummyCtx, fromChan, StringSink(&s)); err != nil {
-				resc <- "ERROR:" + err.Error()
-				return
-			}
-			resc <- s
-		}()
+
+	// Use a dedicated group and channels so this test is independent of
+	// the shared stringGroup/stringc state (and any cached values) used
+	// by the other tests, and can therefore be run repeatedly.
+	release := make(chan string)
+	entered := make(chan struct{})
+	var enterOnce sync.Once
+	var fills AtomicInt
+	dupSuppressSeq.Add(1)
+	groupName := fmt.Sprintf("dup-suppress-cancel-group-%d", dupSuppressSeq.Get())
+	g := NewGroup(groupName, cacheSize, GetterFunc(func(_ context.Context, key string, dest Sink) error {
+		enterOnce.Do(func() { close(entered) })
+		cacheFills.Add(1)
+		fills.Add(1)
+		return dest.SetString("ECHO:" + <-release)
+	}))
+
+	// The first caller blocks inside the Getter, waiting on release.
+	// It is the singleflight leader that owns the in-flight load.
+	leaderCtx, cancelLeader := context.WithCancel(dummyCtx)
+	leaderErr := make(chan error, 1)
+	go func() {
+		var s string
+		leaderErr <- g.Get(leaderCtx, fromChan, StringSink(&s))
+	}()
+
+	// Wait until the leader is parked in the Getter before starting
+	// the duplicate waiter.
+	<-entered
+
+	// A second caller latches on to the leader's in-flight load and
+	// keeps waiting for the result.
+	resc := make(chan string, 1)
+	go func() {
+		var s string
+		if err := g.Get(dummyCtx, fromChan, StringSink(&s)); err != nil {
+			resc <- "ERROR:" + err.Error()
+			return
+		}
+		resc <- s
+	}()
+
+	// The leader gives up. With a context-tied load this would cancel
+	// the underlying fetch and fail the waiter too.
+	cancelLeader()
+	select {
+	case err := <-leaderErr:
+		if err != context.Canceled {
+			t.Errorf("leader Get error = %v; want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for leader to return after cancel")
 	}
 
-	// Wait a bit so both goroutines get merged together via
-	// singleflight.
-	// TODO(bradfitz): decide whether there are any non-offensive
-	// debug/test hooks that could be added to singleflight to
-	// make a sleep here unnecessary.
-	time.Sleep(250 * time.Millisecond)
+	// Unblock the Getter. The abandoned load must still run to
+	// completion and satisfy the waiter.
+	release <- "foo"
 
-	// Unblock the first getter, which should unblock the second
-	// as well.
-	stringc <- "foo"
-
-	for i := 0; i < 2; i++ {
-		select {
-		case v := <-resc:
-			if v != "ECHO:foo" {
-				t.Errorf("got %q; want %q", v, "ECHO:foo")
-			}
-		case <-time.After(5 * time.Second):
-			t.Errorf("timeout waiting on getter #%d of 2", i+1)
+	select {
+	case v := <-resc:
+		if v != "ECHO:foo" {
+			t.Errorf("waiter got %q; want %q", v, "ECHO:foo")
 		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting on the duplicate caller")
+	}
+
+	// The completed load must have populated the cache even though the
+	// leader cancelled.
+	var cached string
+	if err := g.Get(dummyCtx, fromChan, StringSink(&cached)); err != nil {
+		t.Fatal(err)
+	}
+	if cached != "ECHO:foo" {
+		t.Errorf("cached value = %q; want %q", cached, "ECHO:foo")
+	}
+	if got := fills.Get(); got != 1 {
+		t.Errorf("getter fills = %d; want 1", got)
 	}
 }
 
@@ -375,12 +426,12 @@ type orderedFlightGroup struct {
 	orig   flightGroup
 }
 
-func (g *orderedFlightGroup) Do(key string, fn func() (interface{}, error)) (interface{}, error) {
+func (g *orderedFlightGroup) DoChan(key string, fn func() (interface{}, error)) <-chan singleflight.Result {
 	<-g.stage1
 	<-g.stage2
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.orig.Do(key, fn)
+	return g.orig.DoChan(key, fn)
 }
 
 // TestNoDedup tests invariants on the cache size when singleflight is
